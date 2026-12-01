@@ -28,14 +28,7 @@ jobs:
           USER=ci_${{ github.run_id }}
           USER=${USER:0:10}
           PASS="P$(date +%s)!${{ github.run_number }}"
-          cat > /tmp/tinyproxy.conf <<EOF
-          Port 8888
-          Listen 127.0.0.1
-          Timeout 600
-          Allow 127.0.0.1
-          BasicAuth ${USER} ${PASS}
-          DisableViaHeader Yes
-          EOF
+          printf 'Port 8888\nListen 127.0.0.1\nTimeout 600\nAllow 127.0.0.1\nBasicAuth %s %s\nDisableViaHeader Yes\n' "$USER" "$PASS" > /tmp/tinyproxy.conf
           tinyproxy -c /tmp/tinyproxy.conf
           echo "PROXY_USER=${USER}" >> $GITHUB_ENV
           echo "PROXY_PASS=${PASS}" >> $GITHUB_ENV
@@ -53,7 +46,7 @@ jobs:
             sleep 1
           done
           addr=$(curl -sS http://127.0.0.1:4040/api/tunnels | jq -r '.tunnels[0].public_url // empty')
-          if [ -z "$addr" ]; then echo "ngrok failed"; cat /tmp/ngrok.log | tail -50; exit 1; fi
+          if [ -z "$addr" ]; then echo "ngrok failed"; tail -60 /tmp/ngrok.log; exit 1; fi
           hostport=$(echo "$addr" | sed -E 's#^tcp://##')
           host=$(echo "$hostport" | cut -d: -f1)
           port=$(echo "$hostport" | cut -d: -f2)
@@ -65,9 +58,7 @@ jobs:
         env:
           RUN_ID: ${{ github.run_id }}
         run: |
-          cat > proxy.json <<JSON
-          {"url":"${PROXY_URL}","host":"${T_HOST}","port":${T_PORT},"run_id":"${RUN_ID}"}
-          JSON
+          printf '{"url":"%s","host":"%s","port":%s,"run_id":"%s"}\n' "$PROXY_URL" "$T_HOST" "$T_PORT" "$RUN_ID" > proxy.json
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add proxy.json
