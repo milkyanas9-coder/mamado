@@ -18,48 +18,55 @@ jobs:
       - name: Install deps
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y -qq tinyproxy curl
-          curl -fsSL https://github.com/ekzhang/bore/releases/download/v0.5.2/bore-v0.5.2-x86_64-unknown-linux-musl.tar.gz -o /tmp/bore.tar.gz
-          tar -xzf /tmp/bore.tar.gz -C /usr/local/bin
-          chmod +x /usr/local/bin/bore
+          sudo apt-get install -y -qq tinyproxy curl jq
+          curl -fsSL https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz -o /tmp/ngrok.tgz
+          tar -xzf /tmp/ngrok.tgz -C /usr/local/bin
+          chmod +x /usr/local/bin/ngrok
 
       - name: Configure tinyproxy
         run: |
-          cat > /tmp/tinyproxy.conf <<'EOF'
+          USER=ci_${{ github.run_id }}
+          USER=${USER:0:10}
+          PASS="P$(date +%s)!${{ github.run_number }}"
+          cat > /tmp/tinyproxy.conf <<EOF
           Port 8888
           Listen 127.0.0.1
           Timeout 600
           Allow 127.0.0.1
+          BasicAuth ${USER} ${PASS}
           DisableViaHeader Yes
           EOF
           tinyproxy -c /tmp/tinyproxy.conf
+          echo "PROXY_USER=${USER}" >> $GITHUB_ENV
+          echo "PROXY_PASS=${PASS}" >> $GITHUB_ENV
 
-      - name: Start bore tunnel
-        id: bore
+      - name: Start ngrok
+        env:
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
         run: |
-          bore local 8888 --to bore.pub > /tmp/bore.log 2>&1 &
-          echo $! > /tmp/bore.pid
+          ngrok config add-authtoken "$NGROK_AUTHTOKEN"
+          ngrok tcp 8888 --log=stdout > /tmp/ngrok.log 2>&1 &
+          echo $! > /tmp/ngrok.pid
           for i in $(seq 1 60); do
-            if grep -oE 'bore.pub:[0-9]+' /tmp/bore.log | head -1; then break; fi
+            addr=$(curl -sS http://127.0.0.1:4040/api/tunnels 2>/dev/null | jq -r '.tunnels[0].public_url // empty')
+            if [ -n "$addr" ]; then break; fi
             sleep 1
           done
-          endpoint=$(grep -oE 'bore.pub:[0-9]+' /tmp/bore.log | head -1)
-          if [ -z "$endpoint" ]; then echo "bore failed"; cat /tmp/bore.log; exit 1; fi
-          host=$(echo "$endpoint" | cut -d: -f1)
-          port=$(echo "$endpoint" | cut -d: -f2)
-          echo "host=$host" >> $GITHUB_OUTPUT
-          echo "port=$port" >> $GITHUB_OUTPUT
-          echo "url=http://$host:$port" >> $GITHUB_OUTPUT
+          addr=$(curl -sS http://127.0.0.1:4040/api/tunnels | jq -r '.tunnels[0].public_url // empty')
+          if [ -z "$addr" ]; then echo "ngrok failed"; cat /tmp/ngrok.log | tail -50; exit 1; fi
+          hostport=$(echo "$addr" | sed -E 's#^tcp://##')
+          host=$(echo "$hostport" | cut -d: -f1)
+          port=$(echo "$hostport" | cut -d: -f2)
+          echo "T_HOST=$host" >> $GITHUB_ENV
+          echo "T_PORT=$port" >> $GITHUB_ENV
+          echo "PROXY_URL=http://${PROXY_USER}:${PROXY_PASS}@${host}:${port}" >> $GITHUB_ENV
 
       - name: Publish proxy.json
         env:
-          HOST: ${{ steps.bore.outputs.host }}
-          PORT: ${{ steps.bore.outputs.port }}
-          URL: ${{ steps.bore.outputs.url }}
           RUN_ID: ${{ github.run_id }}
         run: |
           cat > proxy.json <<JSON
-          {"url":"${URL}","host":"${HOST}","port":${PORT},"run_id":"${RUN_ID}"}
+          {"url":"${PROXY_URL}","host":"${T_HOST}","port":${T_PORT},"run_id":"${RUN_ID}"}
           JSON
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -69,5 +76,5 @@ jobs:
 
       - name: Keep alive
         run: |
-          echo "proxy published; keeping runner alive"
-          while kill -0 $(cat /tmp/bore.pid) 2>/dev/null; do sleep 30; done
+          echo "proxy published: $T_HOST:$T_PORT"
+          while kill -0 $(cat /tmp/ngrok.pid) 2>/dev/null; do sleep 30; done
