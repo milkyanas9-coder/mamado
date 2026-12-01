@@ -1,0 +1,73 @@
+﻿name: proxy
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  proxy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Install deps
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y -qq tinyproxy curl
+          curl -fsSL https://github.com/ekzhang/bore/releases/download/v0.5.2/bore-v0.5.2-x86_64-unknown-linux-musl.tar.gz -o /tmp/bore.tar.gz
+          tar -xzf /tmp/bore.tar.gz -C /usr/local/bin
+          chmod +x /usr/local/bin/bore
+
+      - name: Configure tinyproxy
+        run: |
+          cat > /tmp/tinyproxy.conf <<'EOF'
+          Port 8888
+          Listen 127.0.0.1
+          Timeout 600
+          Allow 127.0.0.1
+          DisableViaHeader Yes
+          EOF
+          tinyproxy -c /tmp/tinyproxy.conf
+
+      - name: Start bore tunnel
+        id: bore
+        run: |
+          bore local 8888 --to bore.pub > /tmp/bore.log 2>&1 &
+          echo $! > /tmp/bore.pid
+          for i in $(seq 1 60); do
+            if grep -oE 'bore.pub:[0-9]+' /tmp/bore.log | head -1; then break; fi
+            sleep 1
+          done
+          endpoint=$(grep -oE 'bore.pub:[0-9]+' /tmp/bore.log | head -1)
+          if [ -z "$endpoint" ]; then echo "bore failed"; cat /tmp/bore.log; exit 1; fi
+          host=$(echo "$endpoint" | cut -d: -f1)
+          port=$(echo "$endpoint" | cut -d: -f2)
+          echo "host=$host" >> $GITHUB_OUTPUT
+          echo "port=$port" >> $GITHUB_OUTPUT
+          echo "url=http://$host:$port" >> $GITHUB_OUTPUT
+
+      - name: Publish proxy.json
+        env:
+          HOST: ${{ steps.bore.outputs.host }}
+          PORT: ${{ steps.bore.outputs.port }}
+          URL: ${{ steps.bore.outputs.url }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          cat > proxy.json <<JSON
+          {"url":"${URL}","host":"${HOST}","port":${PORT},"run_id":"${RUN_ID}"}
+          JSON
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add proxy.json
+          git commit -m "proxy ${RUN_ID}" || exit 0
+          for i in 1 2 3; do git pull --rebase origin main && git push origin HEAD:main && break; sleep 3; done
+
+      - name: Keep alive
+        run: |
+          echo "proxy published; keeping runner alive"
+          while kill -0 $(cat /tmp/bore.pid) 2>/dev/null; do sleep 30; done
