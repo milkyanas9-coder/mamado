@@ -41,7 +41,9 @@ jobs:
             echo 'MaxClients 50'
           } > /tmp/tinyproxy.conf
           chmod 644 /tmp/tinyproxy.conf
-          tinyproxy -d -c /tmp/tinyproxy.conf || (echo "---config---"; cat /tmp/tinyproxy.conf; echo "---log---"; cat /tmp/tinyproxy.log 2>&1 || true; echo "---end---"; exit 1)
+          sudo tinyproxy -c /tmp/tinyproxy.conf
+          sleep 1
+          pgrep -a tinyproxy || (echo "---config---"; cat /tmp/tinyproxy.conf; echo "---log---"; sudo cat /tmp/tinyproxy.log 2>&1 || true; echo "---end---"; exit 1)
           echo "PROXY_USER=${USER}" >> $GITHUB_ENV
           echo "PROXY_PASS=${PASS}" >> $GITHUB_ENV
 
@@ -81,5 +83,6 @@ jobs:
         run: |
           echo "proxy published: $T_HOST:$T_PORT"
           while kill -0 $(cat /tmp/ngrok.pid) 2>/dev/null; do sleep 30; done
+
 
 
