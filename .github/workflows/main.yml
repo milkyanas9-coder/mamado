@@ -28,22 +28,26 @@ jobs:
           USER=ci_${{ github.run_id }}
           USER=${USER:0:10}
           PASS="P$(date +%s)!${{ github.run_number }}"
+          CONF=/etc/tinyproxy/tinyproxy.conf
           {
+            echo 'User tinyproxy'
+            echo 'Group tinyproxy'
             echo 'Port 8888'
             echo 'Listen 127.0.0.1'
             echo 'Timeout 600'
             echo 'Allow 127.0.0.1'
             printf 'BasicAuth %s %s\n' "$USER" "$PASS"
             echo 'DisableViaHeader Yes'
-            echo 'PidFile "/tmp/tinyproxy.pid"'
-            echo 'LogFile "/tmp/tinyproxy.log"'
+            echo 'PidFile "/run/tinyproxy/tinyproxy.pid"'
+            echo 'LogFile "/var/log/tinyproxy/tinyproxy.log"'
             echo 'StartServers 1'
             echo 'MaxClients 50'
-          } > /tmp/tinyproxy.conf
-          chmod 644 /tmp/tinyproxy.conf
-          sudo tinyproxy -c /tmp/tinyproxy.conf
+          } | sudo tee $CONF > /dev/null
+          sudo mkdir -p /run/tinyproxy /var/log/tinyproxy
+          sudo chown tinyproxy:tinyproxy /run/tinyproxy /var/log/tinyproxy
+          sudo tinyproxy -c $CONF
           sleep 1
-          pgrep -a tinyproxy || (echo "---config---"; cat /tmp/tinyproxy.conf; echo "---log---"; sudo cat /tmp/tinyproxy.log 2>&1 || true; echo "---end---"; exit 1)
+          pgrep -a tinyproxy || (echo "---log---"; sudo tail -50 /var/log/tinyproxy/tinyproxy.log 2>&1 || true; echo "---end---"; exit 1)
           echo "PROXY_USER=${USER}" >> $GITHUB_ENV
           echo "PROXY_PASS=${PASS}" >> $GITHUB_ENV
 
@@ -83,6 +87,7 @@ jobs:
         run: |
           echo "proxy published: $T_HOST:$T_PORT"
           while kill -0 $(cat /tmp/ngrok.pid) 2>/dev/null; do sleep 30; done
+
 
 
 
