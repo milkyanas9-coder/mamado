@@ -29,7 +29,10 @@ jobs:
           USER=${USER:0:10}
           PASS="P$(date +%s)!${{ github.run_number }}"
           printf 'Port 8888\nListen 127.0.0.1\nTimeout 600\nAllow 127.0.0.1\nBasicAuth %s %s\nDisableViaHeader Yes\n' "$USER" "$PASS" > /tmp/tinyproxy.conf
-          tinyproxy -c /tmp/tinyproxy.conf
+          chmod 644 /tmp/tinyproxy.conf
+          ls -la /tmp/tinyproxy.conf
+          wc -c /tmp/tinyproxy.conf
+          tinyproxy -d -c /tmp/tinyproxy.conf || (echo "---config---"; cat /tmp/tinyproxy.conf; echo "---end---"; exit 1)
           echo "PROXY_USER=${USER}" >> $GITHUB_ENV
           echo "PROXY_PASS=${PASS}" >> $GITHUB_ENV
 
@@ -69,3 +72,4 @@ jobs:
         run: |
           echo "proxy published: $T_HOST:$T_PORT"
           while kill -0 $(cat /tmp/ngrok.pid) 2>/dev/null; do sleep 30; done
+
