@@ -931,32 +931,41 @@ function Stop-LatestProxyRun {
     $token = [string]$cfg.githubToken
     $repo = [string]$cfg.githubRepo
     $wf = [string]$cfg.githubWorkflow
-    if (-not $token -or -not $repo) { return }
+    if (-not $token -or -not $repo) { return "" }
     try {
         $runs = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/actions/workflows/$wf/runs?per_page=10" -Headers @{ Authorization = "token $token"; Accept = "application/vnd.github+json" } -ErrorAction Stop
-    } catch { return }
+    } catch { return "" }
     $active = $runs.workflow_runs | Where-Object { $_.status -eq "in_progress" -or $_.status -eq "queued" } | Select-Object -First 1
-    if (-not $active) { return }
-    Write-Info ("cancelling previous run " + $active.id)
+    if (-not $active) { return "" }
+    $activeId = [string]$active.id
+    Write-Info ("cancelling previous run " + $activeId)
     try {
         Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/actions/runs/$($active.id)/cancel" -Method Post -Headers @{ Authorization = "token $token"; Accept = "application/vnd.github+json" } -ErrorAction Stop | Out-Null
     } catch {
         Write-Warn2 ("could not cancel previous run: " + $_.Exception.Message)
-        return
+        return $activeId
     }
     $deadline = (Get-Date).AddSeconds(60)
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Seconds 3
         try {
-            $run = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/actions/runs/$($active.id)" -Headers @{ Authorization = "token $token"; Accept = "application/vnd.github+json" } -ErrorAction Stop
+            $run = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/actions/runs/$activeId" -Headers @{ Authorization = "token $token"; Accept = "application/vnd.github+json" } -ErrorAction Stop
             if ($run.status -ne "in_progress" -and $run.status -ne "queued") { break }
         } catch { break }
     }
+    return $activeId
 }
 
 function Renew-RemoteProxy($cfg) {
-    Stop-LatestProxyRun
+    $canceled = [string](Stop-LatestProxyRun)
     $previous = [string]$cfg.lastProxyRunId
+    if ($canceled) {
+        # The canceled run's proxy.json points at a tunnel that is now dead.
+        # Treat it as already seen so Wait-RemoteProxy cannot accept it.
+        $cfg.lastProxyRunId = $canceled
+        Save-Config $cfg
+        $previous = $canceled
+    }
     if (-not (Start-RemoteProxyWorkflow)) { return $null }
     Write-Info "waiting for the new proxy to be published (this can take a few minutes)..."
     $remote = Wait-RemoteProxy $previous 540
