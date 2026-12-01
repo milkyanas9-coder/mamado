@@ -28,11 +28,20 @@ jobs:
           USER=ci_${{ github.run_id }}
           USER=${USER:0:10}
           PASS="P$(date +%s)!${{ github.run_number }}"
-          printf 'Port 8888\nListen 127.0.0.1\nTimeout 600\nAllow 127.0.0.1\nBasicAuth %s %s\nDisableViaHeader Yes\n' "$USER" "$PASS" > /tmp/tinyproxy.conf
+          {
+            echo 'Port 8888'
+            echo 'Listen 127.0.0.1'
+            echo 'Timeout 600'
+            echo 'Allow 127.0.0.1'
+            printf 'BasicAuth %s %s\n' "$USER" "$PASS"
+            echo 'DisableViaHeader Yes'
+            echo 'PidFile "/tmp/tinyproxy.pid"'
+            echo 'LogFile "/tmp/tinyproxy.log"'
+            echo 'StartServers 1'
+            echo 'MaxClients 50'
+          } > /tmp/tinyproxy.conf
           chmod 644 /tmp/tinyproxy.conf
-          ls -la /tmp/tinyproxy.conf
-          wc -c /tmp/tinyproxy.conf
-          tinyproxy -d -c /tmp/tinyproxy.conf || (echo "---config---"; cat /tmp/tinyproxy.conf; echo "---end---"; exit 1)
+          tinyproxy -d -c /tmp/tinyproxy.conf || (echo "---config---"; cat /tmp/tinyproxy.conf; echo "---log---"; cat /tmp/tinyproxy.log 2>&1 || true; echo "---end---"; exit 1)
           echo "PROXY_USER=${USER}" >> $GITHUB_ENV
           echo "PROXY_PASS=${PASS}" >> $GITHUB_ENV
 
@@ -72,4 +81,5 @@ jobs:
         run: |
           echo "proxy published: $T_HOST:$T_PORT"
           while kill -0 $(cat /tmp/ngrok.pid) 2>/dev/null; do sleep 30; done
+
 
