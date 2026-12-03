@@ -3,6 +3,10 @@
 on:
   workflow_dispatch:
 
+concurrency:
+  group: proxy
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
@@ -19,75 +23,114 @@ jobs:
         run: |
           sudo apt-get update -y
           sudo apt-get install -y -qq tinyproxy curl jq
-          curl -fsSL https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz -o /tmp/ngrok.tgz
-          tar -xzf /tmp/ngrok.tgz -C /usr/local/bin
-          chmod +x /usr/local/bin/ngrok
+
+      - name: Join tailnet
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TS_AUTHKEY" ]; then
+            echo "::error::TS_AUTHKEY secret is not set. Create a Tailscale auth key and add it to the repository secrets."
+            exit 1
+          fi
+          curl -fsSL https://tailscale.com/install.sh -o /tmp/tailscale-install.sh
+          sh /tmp/tailscale-install.sh
+          sudo systemctl enable --now tailscaled 2>/dev/null || true
+          sudo tailscale up \
+            --auth-key="$TS_AUTHKEY" \
+            --hostname="gh-proxy-${GITHUB_RUN_ID}" \
+            --accept-dns=false \
+            --accept-routes=false \
+            --timeout=90s
+          TS_IP=$(sudo tailscale ip -4 | head -n 1)
+          if [ -z "$TS_IP" ]; then
+            echo "::error::Tailscale did not assign an IPv4 address"
+            sudo tailscale status || true
+            exit 1
+          fi
+          echo "TS_IP=$TS_IP" >> "$GITHUB_ENV"
+          echo "tailnet address: $TS_IP"
 
       - name: Configure tinyproxy
         run: |
-          USER=ci_${{ github.run_id }}
-          USER=${USER:0:10}
-          PASS="P$(date +%s)!${{ github.run_number }}"
+          PROXY_USER="ci_${GITHUB_RUN_ID}"
+          PROXY_USER="${PROXY_USER:0:10}"
+          PROXY_PASS="P$(date +%s)!${GITHUB_RUN_NUMBER}"
           CONF=/etc/tinyproxy/tinyproxy.conf
           {
             echo 'User tinyproxy'
             echo 'Group tinyproxy'
             echo 'Port 8888'
-            echo 'Listen 127.0.0.1'
+            echo "Listen ${TS_IP}"
             echo 'Timeout 600'
             echo 'Allow 127.0.0.1'
-            printf 'BasicAuth %s %s\n' "$USER" "$PASS"
+            echo 'Allow 100.64.0.0/10'
+            printf 'BasicAuth %s %s\n' "$PROXY_USER" "$PROXY_PASS"
             echo 'DisableViaHeader Yes'
             echo 'PidFile "/run/tinyproxy/tinyproxy.pid"'
             echo 'LogFile "/var/log/tinyproxy/tinyproxy.log"'
             echo 'StartServers 1'
             echo 'MaxClients 50'
-          } | sudo tee $CONF > /dev/null
+          } | sudo tee "$CONF" > /dev/null
           sudo mkdir -p /run/tinyproxy /var/log/tinyproxy
           sudo chown tinyproxy:tinyproxy /run/tinyproxy /var/log/tinyproxy
-          sudo tinyproxy -c $CONF
+          sudo systemctl stop tinyproxy 2>/dev/null || true
+          sudo pkill -x tinyproxy 2>/dev/null || true
+          sudo tinyproxy -c "$CONF"
           sleep 1
           pgrep -a tinyproxy || (echo "---log---"; sudo tail -50 /var/log/tinyproxy/tinyproxy.log 2>&1 || true; echo "---end---"; exit 1)
-          echo "PROXY_USER=${USER}" >> $GITHUB_ENV
-          echo "PROXY_PASS=${PASS}" >> $GITHUB_ENV
-
-      - name: Start ngrok
-        env:
-          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
-        run: |
-          ngrok config add-authtoken "$NGROK_AUTHTOKEN"
-          ngrok tcp 8888 --log=stdout > /tmp/ngrok.log 2>&1 &
-          echo $! > /tmp/ngrok.pid
-          for i in $(seq 1 60); do
-            addr=$(curl -sS http://127.0.0.1:4040/api/tunnels 2>/dev/null | jq -r '.tunnels[0].public_url // empty')
-            if [ -n "$addr" ]; then break; fi
+          PROXY_URL="http://${PROXY_USER}:${PROXY_PASS}@${TS_IP}:8888"
+          ok=0
+          for _ in $(seq 1 10); do
+            if curl -fsS --max-time 5 --proxy "$PROXY_URL" https://api.ipify.org > /dev/null; then ok=1; break; fi
             sleep 1
           done
-          addr=$(curl -sS http://127.0.0.1:4040/api/tunnels | jq -r '.tunnels[0].public_url // empty')
-          if [ -z "$addr" ]; then echo "ngrok failed"; tail -60 /tmp/ngrok.log; exit 1; fi
-          hostport=$(echo "$addr" | sed -E 's#^tcp://##')
-          host=$(echo "$hostport" | cut -d: -f1)
-          port=$(echo "$hostport" | cut -d: -f2)
-          echo "T_HOST=$host" >> $GITHUB_ENV
-          echo "T_PORT=$port" >> $GITHUB_ENV
-          echo "PROXY_URL=http://${PROXY_USER}:${PROXY_PASS}@${host}:${port}" >> $GITHUB_ENV
+          if [ "$ok" != "1" ]; then
+            echo "::error::tinyproxy is not reachable through the tailnet address"
+            sudo tail -50 /var/log/tinyproxy/tinyproxy.log || true
+            exit 1
+          fi
+          {
+            echo "PROXY_USER=${PROXY_USER}"
+            echo "PROXY_PASS=${PROXY_PASS}"
+            echo "PROXY_URL=${PROXY_URL}"
+          } >> "$GITHUB_ENV"
 
       - name: Publish proxy.json
         env:
           RUN_ID: ${{ github.run_id }}
         run: |
-          printf '{"url":"%s","host":"%s","port":%s,"run_id":"%s"}\n' "$PROXY_URL" "$T_HOST" "$T_PORT" "$RUN_ID" > proxy.json
+          printf '{"url":"%s","host":"%s","port":%s,"run_id":"%s","provider":"tailscale"}\n' "$PROXY_URL" "$TS_IP" 8888 "$RUN_ID" > proxy.json
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add proxy.json
-          git commit -m "proxy ${RUN_ID}" || exit 0
-          for i in 1 2 3; do git pull --rebase origin main && git push origin HEAD:main && break; sleep 3; done
+          if git diff --cached --quiet; then
+            echo "proxy.json unchanged, nothing to publish"
+            exit 0
+          fi
+          git commit -m "proxy ${RUN_ID}"
+          pushed=0
+          for _ in 1 2 3; do
+            if ! git pull --rebase origin main; then
+              git rebase --abort 2>/dev/null || true
+              sleep 3
+              continue
+            fi
+            if git push origin HEAD:main; then pushed=1; break; fi
+            sleep 3
+          done
+          if [ "$pushed" != "1" ]; then
+            echo "::error::could not push proxy.json to main"
+            exit 1
+          fi
 
       - name: Keep alive
         run: |
-          echo "proxy published: $T_HOST:$T_PORT"
-          while kill -0 $(cat /tmp/ngrok.pid) 2>/dev/null; do sleep 30; done
-
-
-
-
+          echo "proxy published: $TS_IP:8888"
+          while pgrep -x tinyproxy > /dev/null && [ "$(sudo tailscale status --json 2>/dev/null | jq -r '.BackendState // empty')" = "Running" ]; do
+            sleep 30
+          done
+          echo "::error::proxy or tailnet connection went down"
+          sudo tail -50 /var/log/tinyproxy/tinyproxy.log || true
+          sudo tailscale status || true
+          exit 1

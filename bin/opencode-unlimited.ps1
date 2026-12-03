@@ -152,6 +152,46 @@ function Get-Curl {
     return ""
 }
 
+function Get-TailscaleCli {
+    $cmd = Get-Command tailscale -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $candidates = @(
+        "C:\Program Files\Tailscale\tailscale.exe",
+        "C:\Program Files (x86)\Tailscale\tailscale.exe",
+        "/usr/bin/tailscale",
+        "/usr/local/bin/tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+    )
+    foreach ($path in $candidates) { if (Test-Path $path) { return $path } }
+    return ""
+}
+
+function Test-TailscaleAddress([string]$Value) {
+    $ip = $null
+    if (-not [System.Net.IPAddress]::TryParse($Value, [ref]$ip)) { return $false }
+    $bytes = $ip.GetAddressBytes()
+    return ($bytes.Length -eq 4 -and $bytes[0] -eq 100 -and $bytes[1] -ge 64 -and $bytes[1] -le 127)
+}
+
+function Test-TailscaleRoute([string]$ProxyUrl) {
+    try { $uri = [Uri]$ProxyUrl } catch { return $true }
+    if (-not (Test-TailscaleAddress $uri.Host)) { return $true }
+    $ts = Get-TailscaleCli
+    if (-not $ts) {
+        Write-Bad ("remote proxy uses Tailscale (" + $uri.Host + ") but Tailscale is not installed")
+        Write-Info "install it from https://tailscale.com/download and sign in to the same tailnet"
+        return $false
+    }
+    $state = $null
+    try { $state = (& $ts status --json 2>$null) | ConvertFrom-Json } catch { $state = $null }
+    if (-not $state -or [string]$state.BackendState -ne "Running") {
+        Write-Bad "Tailscale is installed but not connected"
+        Write-Info "start Tailscale and sign in to the tailnet that owns the remote proxy"
+        return $false
+    }
+    return $true
+}
+
 function Invoke-Curl([string[]]$CurlArgs) {
     $curl = Get-Curl
     if (-not $curl) { return $null }
@@ -705,6 +745,7 @@ function Test-PluginLive {
 
 
 function Set-ServiceEnv([string]$Name, [string]$Value) {
+    # OpenCode background service only. Never User/Machine env, never WinINET.
     $oc = Resolve-OpenCode
     try {
         if ([string]::IsNullOrEmpty($Value)) {
@@ -713,6 +754,24 @@ function Set-ServiceEnv([string]$Name, [string]$Value) {
             & $oc service set env $Name $Value 2>$null | Out-Null
         }
     } catch { }
+}
+
+function Clear-WindowsProxyLeak([string]$Url) {
+    $names = @("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+    foreach ($name in $names) {
+        foreach ($scope in @("User", "Process")) {
+            $cur = [Environment]::GetEnvironmentVariable($name, $scope)
+            if (-not $cur) { continue }
+            $ours = $false
+            if ($Url -and $cur -eq $Url) { $ours = $true }
+            if ($cur -match "127\.0\.0\.1:8899") { $ours = $true }
+            if ($cur -match "tcp\.[a-z0-9-]+\.ngrok\.io") { $ours = $true }
+            if ($ours) {
+                [Environment]::SetEnvironmentVariable($name, $null, $scope)
+                Write-Info ("cleared $scope $name so it cannot leak to the rest of Windows")
+            }
+        }
+    }
 }
 
 function Restart-Service {
@@ -844,23 +903,32 @@ function Get-ProxyPool($cfg) {
     return $pool
 }
 
-function Get-RemoteProxyJson {
+function Get-RemoteProxyJson([switch]$Quiet) {
     $cfg = Get-Config
     $token = [string]$cfg.githubToken
     $repo = [string]$cfg.githubRepo
     $branch = [string]$cfg.githubBranch
-    if (-not $token -or -not $repo) { Write-Bad "github token/repo not configured"; return $null }
+    if (-not $token -or -not $repo) {
+        if (-not $Quiet) { Write-Bad "github token/repo not configured" }
+        return $null
+    }
     $uri = "https://api.github.com/repos/$repo/contents/proxy.json?ref=$branch"
     try {
         $meta = Invoke-RestMethod -Uri $uri -Headers @{ Authorization = "token $token"; Accept = "application/vnd.github+json" } -ErrorAction Stop
     } catch {
-        Write-Warn2 ("remote proxy fetch failed: " + $_.Exception.Message)
+        if (-not $Quiet) { Write-Warn2 ("remote proxy fetch failed: " + $_.Exception.Message) }
         return $null
     }
-    if (-not $meta.content) { Write-Warn2 "proxy.json has no content"; return $null }
+    if (-not $meta.content) {
+        if (-not $Quiet) { Write-Warn2 "proxy.json has no content" }
+        return $null
+    }
     $bytes = [Convert]::FromBase64String(($meta.content -replace "\s", ""))
     $text = [System.Text.Encoding]::UTF8.GetString($bytes)
-    try { return ($text | ConvertFrom-Json) } catch { Write-Warn2 "proxy.json is not valid json"; return $null }
+    try { return ($text | ConvertFrom-Json) } catch {
+        if (-not $Quiet) { Write-Warn2 "proxy.json is not valid json" }
+        return $null
+    }
 }
 
 function Fetch-RemoteProxy($cfg, [switch]$Apply) {
@@ -912,15 +980,17 @@ function Start-RemoteProxyWorkflow {
 
 function Wait-RemoteProxy([string]$PreviousRunId, [int]$TimeoutSec = 540) {
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $started = Get-Date
     $last = $PreviousRunId
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Seconds 10
-        $remote = Get-RemoteProxyJson
+        $remote = Get-RemoteProxyJson -Quiet
         if ($remote -and $remote.run_id -and [string]$remote.run_id -ne $last) {
             Write-Ok ("new remote proxy arrived: run " + $remote.run_id)
             return $remote
         }
-        Write-Info ("waiting for new proxy... (" + [int]((Get-Date) - (Get-Date).AddSeconds(-$TimeoutSec)).TotalSeconds + "s)")
+        $elapsed = [int]((Get-Date) - $started).TotalSeconds
+        Write-Info ("waiting for new proxy... (" + $elapsed + "s/" + $TimeoutSec + "s)")
     }
     Write-Warn2 "timed out waiting for a new remote proxy"
     return $null
@@ -1074,10 +1144,12 @@ function Set-ProxyEnv([string]$Url) {
 function Apply-Proxy($cfg, [switch]$SkipTest) {
     if (-not $cfg.proxy) {
         Set-ProxyEnv ""
+        Clear-WindowsProxyLeak ""
         Write-Ok "service proxy cleared, direct egress"
         return $true
     }
     $url = $cfg.proxy
+    if (-not (Test-TailscaleRoute $url)) { return $false }
     $viaBridge = $false
     if ($url -match "^socks5h?://") {
         if (-not (Start-Bridge $cfg)) { return $false }
@@ -1091,7 +1163,9 @@ function Apply-Proxy($cfg, [switch]$SkipTest) {
         return $false
     }
     Set-ProxyEnv $url
-    Write-Ok ("service proxy set: " + $url)
+    Clear-WindowsProxyLeak $url
+    Write-Ok ("opencode service proxy set: " + $url)
+    Write-Info "Windows, browser, and other apps are not proxied"
     return $true
 }
 
@@ -2591,9 +2665,11 @@ function Cmd-Proxy {
                 "status" {
                     $remote = Get-RemoteProxyJson
                     if ($remote) {
+                        $user = ""
+                        try { $user = ([Uri]$remote.url).UserInfo.Split(":")[0] } catch { }
+                        Write-Info ("provider : " + $(if ($remote.provider) { $remote.provider } else { "unknown" }))
                         Write-Info ("host     : " + $remote.host + ":" + $remote.port)
-                        Write-Info ("user     : " + $remote.username)
-                        Write-Info ("created  : " + $remote.created_at)
+                        if ($user) { Write-Info ("user     : " + $user) }
                         Write-Info ("run id   : " + $remote.run_id)
                     } else {
                         Write-Warn2 "no remote proxy published yet"
@@ -2875,6 +2951,9 @@ function Cmd-Help {
     Write-Info "proxy pool refresh   refetch the list now"
     Write-Info "proxy pool clear     empty the pool, upstream left as is"
     Write-Info "proxy next           jump to the next pooled proxy now"
+    Write-Info "proxy remote status  show the GitHub Actions proxy"
+    Write-Info "proxy remote fetch   apply the published remote proxy"
+    Write-Info "proxy remote renew   cancel the current run and start a new one"
     Write-Info "plugin               is the shield loaded, and where it lives"
     Write-Info "plugin install|off   list or unlist the shield in the opencode config"
     Write-Info "warp on|off|rotate   Cloudflare WARP path (optional)"

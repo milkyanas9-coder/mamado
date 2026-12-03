@@ -208,6 +208,9 @@ OpenCode reloads its config on save, so the plugin appears without a restart. `p
 | `opencode-unlimited plugin` | Is the shield loaded, and where it lives |
 | `opencode-unlimited plugin install\|off` | List or unlist it in the OpenCode config |
 | `opencode-unlimited proxy next` | Jump to the next pooled proxy now |
+| `opencode-unlimited proxy remote status` | Show the proxy published by the GitHub Actions workflow |
+| `opencode-unlimited proxy remote fetch` | Apply the published remote proxy |
+| `opencode-unlimited proxy remote renew` | Cancel the current run, start a new one, and apply it |
 | `opencode-unlimited warp on\|off\|rotate` | Optional Cloudflare WARP path |
 | `opencode-unlimited run <args...>` | Run OpenCode, record a free-limit hit |
 | `opencode-unlimited uninstall` | Remove slash commands, plugin and local state |
@@ -288,6 +291,45 @@ opencode-unlimited proxy pool clear  # forget the pool and the cached list
 ```
 
 SOCKS5 proxies go through a small local bridge, because the OpenCode service speaks HTTP proxies. HTTP proxies are used directly. Proxies are never set globally on the machine — only in the service environment.
+
+---
+
+## Remote proxy on GitHub Actions
+
+If you do not want to keep a proxy running yourself, the repo ships a workflow that does it for you:
+
+- `.github/workflows/main.yml` starts tinyproxy on a GitHub-hosted Ubuntu runner.
+- The runner joins your Tailscale tailnet, so the proxy is not exposed to the public internet.
+- It commits `proxy.json` (`url`, `host`, `port`, `run_id`, `provider`) back to `main`.
+- The job lasts at most 350 minutes. After that, start a new one with `proxy remote renew`.
+
+Tailscale's free plan is enough and needs no credit card. ngrok is no longer used because TCP tunnels there now require a card.
+
+### One-time setup
+
+1. Install Tailscale on every machine that runs OpenCode and sign in: <https://tailscale.com/download>
+2. Create an auth key at <https://login.tailscale.com/admin/settings/keys>:
+   - **Ephemeral** — the runner leaves the tailnet as soon as the job ends.
+   - **Reusable** — every run needs a key, and a one-off key breaks the next run.
+   - **Pre-approved** if your tailnet has device approval enabled.
+3. In the GitHub repo, open **Settings → Secrets and variables → Actions** and add `TS_AUTHKEY` with that key.
+4. In **Settings → Actions → General → Workflow permissions**, allow **Read and write permissions**. The workflow has to commit `proxy.json` to `main`, and branch protection must let the Actions bot push.
+5. Open **Actions → proxy → Run workflow** once and wait for the run to publish.
+6. If your tailnet uses restrictive ACLs, allow TCP port `8888` from your devices to the ephemeral runner.
+
+### Use it
+
+```powershell
+opencode-unlimited proxy remote status   # show what is published, change nothing
+opencode-unlimited proxy remote fetch    # apply the published proxy
+opencode-unlimited proxy remote renew    # cancel the current run, start a new one, apply it
+```
+
+`fetch` adds the proxy to the pool, applies it to OpenCode's background service, restarts the service, and prints the exit address. `renew` is what you want when the 350-minute job has expired or the exit block is spent.
+
+Before applying a `100.64.0.0/10` address, the client checks that Tailscale is installed and connected. If it is not, the command stops with a clear message instead of leaving OpenCode on a dead proxy.
+
+The GitHub token, repo, branch and workflow file are read from `~/.config/opencode/unlimited.json` (`githubToken`, `githubRepo`, `githubBranch`, `githubWorkflow`). Use a fine-grained token with **Actions: read and write** and **Contents: read** for that repository.
 
 ---
 
