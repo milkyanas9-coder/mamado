@@ -2660,8 +2660,14 @@ function Cmd-Proxy {
         "remote" {
             $action = if ($Rest.Count -ge 2) { $Rest[1] } else { "fetch" }
             switch ($action) {
-                "fetch" { Fetch-RemoteProxy $cfg -Apply | Out-Null }
-                "renew" { Renew-RemoteProxy $cfg | Out-Null }
+                "fetch" {
+                    $result = Fetch-RemoteProxy $cfg -Apply
+                    if (-not $result) { exit 1 }
+                }
+                "renew" {
+                    $result = Renew-RemoteProxy $cfg
+                    if (-not $result) { exit 1 }
+                }
                 "status" {
                     $remote = Get-RemoteProxyJson
                     if ($remote) {
